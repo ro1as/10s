@@ -28,8 +28,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # builtin：只用树里自带的那份，不注入
 # kprobe：注入官方版 + kprobe 钩子（会先摘掉树里自带的，避免重复定义）
 # manual：注入官方版 + 改源码插钩子（kprobe 卡开机时用）
+# sukisu：注入 SukiSU-Nova 的内核代码（配 SukiSU-Nova 管理器，功能最全）
 # none：不启用 KernelSU，只编内核排查问题
 : "${KSU_MODE:=auto}"
+: "${KSU_VERSION_CODE:=}"      # 例：35000。固定内核上报的 KernelSU 版本号，浅克隆时必须显式指定
+: "${KSU_SUKISU_REPO:=https://github.com/SukiSU-Nova/SukiSU-Nova}"
+: "${KSU_SUKISU_TAG:=v3.0.0}"  # SukiSU-Nova 的 tag
 
 : "${CLANG_BRANCH:=android11-release}"
 : "${CLANG_VERSION:=r377782c}"
@@ -73,7 +77,7 @@ for c in git make gcc curl tar python3 bc; do command -v "$c" >/dev/null || die 
 AVAIL_G=$(df -Pk "$WORKDIR" | awk 'NR==2{print int($4/1048576)}')
 echo "    可用磁盘 ${AVAIL_G}G，编译线程 $JOBS"
 if [ "$AVAIL_G" -lt 18 ]; then warn "磁盘不足 18G，4.19 全量编译有可能中途写满"; fi
-case "$KSU_MODE" in auto|builtin|kprobe|manual|none) ;; *) die "KSU_MODE 只能是 auto / builtin / kprobe / manual / none";; esac
+case "$KSU_MODE" in auto|builtin|kprobe|manual|sukisu|none) ;; *) die "KSU_MODE 只能是 auto / builtin / kprobe / manual / sukisu / none";; esac
 if [ -n "$KERNEL_LOCALVERSION" ] && [ "${KERNEL_LOCALVERSION:0:1}" != "-" ]; then
   die "KERNEL_LOCALVERSION 要以 - 开头，例如 -g4255a1a"
 fi
@@ -180,14 +184,19 @@ if [ "$KSU_MODE" = builtin ]; then
   ok "不再注入官方 KernelSU，版本随源码树（内核侧已内置）"
 fi
 
-if [ "$KSU_MODE" = kprobe ] || [ "$KSU_MODE" = manual ]; then
-  log "集成官方 KernelSU $KSU_VERSION（模式：$KSU_MODE）"
+if [ "$KSU_MODE" = kprobe ] || [ "$KSU_MODE" = manual ] || [ "$KSU_MODE" = sukisu ]; then
+  if [ "$KSU_MODE" = sukisu ]; then
+    KSU_REPO_EFF="$KSU_SUKISU_REPO"; KSU_TAG_EFF="$KSU_SUKISU_TAG"; KSU_NAME_EFF="SukiSU-Nova"
+  else
+    KSU_REPO_EFF="$KSU_REPO"; KSU_TAG_EFF="$KSU_VERSION"; KSU_NAME_EFF="KernelSU"
+  fi
+  log "集成 $KSU_NAME_EFF $KSU_TAG_EFF（模式：$KSU_MODE）"
   KSU_DIR="$WORKDIR/KernelSU"
   if [ ! -d "$KSU_DIR/.git" ]; then
-    # 不浅克隆：KernelSU 用自己的 commit 计数生成版本号，浅克隆会退化成固定值
-    git clone -b "$KSU_VERSION" "$KSU_REPO" "$KSU_DIR" || die "KernelSU 源码克隆失败"
+    # 不浅克隆：内核侧的版本号由 git 提交数算出，浅克隆会退化成 1，管理器会判定内核不可用
+    git clone -b "$KSU_TAG_EFF" "$KSU_REPO_EFF" "$KSU_DIR" || die "$KSU_NAME_EFF 源码克隆失败"
   fi
-  ok "KernelSU $(git -C "$KSU_DIR" describe --tags --always)"
+  ok "$KSU_NAME_EFF $(git -C "$KSU_DIR" describe --tags --always) ，提交数 $(git -C "$KSU_DIR" rev-list --count HEAD)"
 
   DRV="$KSRC/drivers"
   rm -f "$DRV/kernelsu"
@@ -206,8 +215,10 @@ PY
   ok "已挂载 drivers/kernelsu 并改好 drivers/Makefile、drivers/Kconfig"
 
   CONFIG_VALS+=("KSU=y")
-  if [ "$KSU_MODE" = kprobe ]; then
+  if [ "$KSU_MODE" = kprobe ] || [ "$KSU_MODE" = sukisu ]; then
     CONFIG_VALS+=("KPROBES=y" "KPROBE_EVENTS=y")
+    # SukiSU-Nova 的 Kconfig 额外依赖 EXT4_FS（它要用 ext4_unregister_sysfs）
+    if [ "$KSU_MODE" = sukisu ]; then CONFIG_VALS+=("EXT4_FS=y"); fi
   else
     # 手动集成模式必须关掉 kprobe：KernelSU 的 ksud.c 用 #ifdef CONFIG_KPROBES 二选一决定用哪套钩子
     CONFIG_VALS+=("KPROBES=n" "KPROBE_EVENTS=n")
@@ -217,6 +228,38 @@ fi
 CONFIG_VALS+=("MODULES=y" "OVERLAY_FS=y")   # KPROBES 依赖 MODULES；KernelSU 的 Kconfig 依赖 OVERLAY_FS
 if [ "$KSU_MODE" = none ]; then
   CONFIG_VALS+=("KSU=n")                    # 第三方树常预置 CONFIG_KSU=y，none 模式要显式关掉
+fi
+
+# 固定 KernelSU 的内部版本号。内核源码是用 --depth=1 浅克隆的，树里那句
+# `git rev-list --count HEAD` 只会算出 1，管理器拿到版本号 1 会直接判定内核不可用（显示"未安装"）。
+# 这里把钱里的 -DKSU_GIT_VERSION 注释掉，再追加一个显式值。
+if [ -n "$KSU_VERSION_CODE" ]; then
+  case "$KSU_VERSION_CODE" in
+    ''|*[!0-9]*) die "KSU_VERSION_CODE 只能是数字，例如 35000";;
+  esac
+  case "$KSU_MODE" in
+    builtin)                KSU_MK="$KSRC/$KSU_BUNDLED/Makefile" ;;
+    kprobe|manual|sukisu)   KSU_MK="$KSU_DIR/kernel/Makefile" ;;
+    *)             KSU_MK="" ;;
+  esac
+  if [ -n "$KSU_MK" ] && [ -f "$KSU_MK" ]; then
+    log "固定 KernelSU 版本号 = $KSU_VERSION_CODE"
+    sed -i '/-DKSU_GIT_VERSION/s|^|# 由 build-kernel.sh 注释 |' "$KSU_MK"
+    printf '\n# build-kernel.sh: 显式指定 KernelSU 版本号（覆盖 git 计数）\nccflags-y += -DKSU_GIT_VERSION=%s\n' "$KSU_VERSION_CODE" >> "$KSU_MK"
+    ok "$(basename "$(dirname "$KSU_MK")")/Makefile 已锁定版本号"
+    # 双保险：把 ksu.h 里 "KSU_GIT_VERSION 未定义时退回 16" 的兜底值也改掉，
+    # 免得 Makefile 的 -D 因路径判断没生效时又退回 16
+    case "$KSU_MODE" in
+      builtin) KSU_HDR="$KSRC/$KSU_BUNDLED/ksu.h" ;;
+      *)       KSU_HDR="$KSU_DIR/kernel/ksu.h" ;;
+    esac
+    if [ -f "$KSU_HDR" ] && grep -q '#define KERNEL_SU_VERSION (16)' "$KSU_HDR"; then
+      sed -i "s|#define KERNEL_SU_VERSION (16)|#define KERNEL_SU_VERSION ($KSU_VERSION_CODE)|" "$KSU_HDR"
+      ok "ksu.h 兜底版本号也已改为 $KSU_VERSION_CODE"
+    fi
+  else
+    warn "当前模式（$KSU_MODE）没有可改的 KernelSU Makefile，忽略 KSU_VERSION_CODE"
+  fi
 fi
 
 log "改写 defconfig"
@@ -409,6 +452,7 @@ if [ -n "$KSUVER_LINE" ]; then echo "    $KSUVER_LINE（KernelSU 内部版本号
 case "$KSU_MODE" in
   builtin)        echo "    KernelSU：使用源码树自带（$KSU_BUNDLED）" ;;
   kprobe|manual)  echo "    KernelSU：官方 $KSU_VERSION（$KSU_MODE 模式）" ;;
+  sukisu)         echo "    KernelSU：SukiSU-Nova $KSU_SUKISU_TAG（kprobe 模式）" ;;
   none)           echo "    KernelSU：未启用（纯内核）" ;;
 esac
 echo "    内核版本串： $(cat "$OUT/include/config/kernel.release" 2>/dev/null || echo 未知)"
