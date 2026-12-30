@@ -515,6 +515,21 @@ ok "配置检查通过"
 # 快速检查：先单独把 drivers/kernelsu 编一遍（1~3 分钟），
 # 这样 KSU 源码编译不过时能立刻失败，不用等整颗内核跑十几分钟
 if [ "$KSU_MODE" = sukisu ] || [ "$KSU_MODE" = kprobe ] || [ "$KSU_MODE" = manual ]; then
+  # SukiSU 的源码会直接 #include 内核 security/selinux 的头，而 flask.h / av_permissions.h
+  # 不是源码里现成的，是编译 security/selinux 时由 scripts/selinux/genheaders 现场生成的。
+  # 全量编译时 security/ 排在 drivers/ 前面，天然没问题；单编 drivers/kernelsu 得先补上这一步。
+  if [ "$KSU_MODE" = sukisu ]; then
+    FLASK="$KSRC/$OUT/security/selinux/flask.h"
+    if [ ! -f "$FLASK" ]; then
+      log "预生成 security/selinux/flask.h（SukiSU 直接引用内核 selinux 头）"
+      "${MAKE_BASE[@]}" scripts >/dev/null 2>&1 || true
+      if ! "${MAKE_BASE[@]}" security/selinux/flask.h >>"$LOGS/ksu.log" 2>&1; then
+        "${MAKE_BASE[@]}" security/selinux/ >>"$LOGS/ksu.log" 2>&1 || true
+      fi
+      if [ -f "$FLASK" ]; then ok "flask.h 已生成"; else warn "flask.h 未生成，快速检查可能因缺头文件失败"; fi
+    fi
+  fi
+
   log "快速检查：单独编译 drivers/kernelsu"
   set +e
   "${MAKE_BASE[@]}" drivers/kernelsu/ >"$LOGS/ksu.log" 2>&1
