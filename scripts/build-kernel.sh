@@ -262,6 +262,42 @@ if [ -n "$KSU_VERSION_CODE" ]; then
   fi
 fi
 
+# ------------------------------------------------------------------ 4.x 兼容补丁
+# SukiSU-Nova 的 MODULE_IMPORT_NS() 是 5.4 才引入的宏，4.19/4.14 上会直接报
+# "a parameter list without types is only allowed in a function definition"，编译中断。
+if [ "$KSU_MODE" = sukisu ] && [ -d "$KSU_DIR/kernel" ]; then
+  python3 - "$KSU_DIR/kernel" "$KVER" <<'PY'
+import sys, os, re
+root, kver = sys.argv[1], sys.argv[2]
+try:
+    major, minor = (int(x) for x in kver.split('.')[:2])
+except Exception:
+    sys.exit(0)
+if (major, minor) >= (5, 4):
+    print('    内核 >= 5.4，MODULE_IMPORT_NS 可用，无需补丁')
+    sys.exit(0)
+pat = re.compile(r'(?m)^(\s*)MODULE_IMPORT_NS\([^)]*\);\s*$')
+n = 0
+for dirpath, _, files in os.walk(root):
+    for fn in files:
+        if not fn.endswith(('.c', '.h')):
+            continue
+        p = os.path.join(dirpath, fn)
+        try:
+            s = open(p, errors='ignore').read()
+        except OSError:
+            continue
+        if 'MODULE_IMPORT_NS' not in s:
+            continue
+        new = pat.sub(r'\1/* MODULE_IMPORT_NS 需要 5.4+，4.x 上注释掉 */', s)
+        if new != s:
+            open(p, 'w').write(new)
+            n += 1
+            print('    已打补丁', os.path.relpath(p, root))
+print('    共修 %d 个文件' % n)
+PY
+fi
+
 log "改写 defconfig"
 SETDEF="$KSRC/arch/arm64/configs/$DEFCONFIG"
 for kv in "${CONFIG_VALS[@]}"; do
