@@ -38,7 +38,7 @@ on:
         default: "v0.9.5"
         type: string
       ksu_mode:
-        description: "auto＝用树里自带的；kprobe/manual 注入官方 KSU；sukisu 注入 SukiSU-Nova 内核代码（配 Nova 管理器）；none 只编内核"
+        description: "auto＝用树里自带的；kprobe/manual 注入官方 KSU；sukisu 注入 SukiSU-Nova（默认 builtin-new 分支，非 GKI 专用）；none 只编内核"
         required: true
         default: "auto"
         type: choice
@@ -54,6 +54,19 @@ on:
         required: false
         default: ""
         type: string
+      sukisu_branch:
+        description: "SukiSU-Nova 分支：builtin-new＝非 GKI 老内核专用（默认）；main＝只适合 5.10+"
+        required: false
+        default: "builtin-new"
+        type: string
+      sukisu_hook:
+        description: "SukiSU 钩子方式：branch_link＝ARM64 分支指令劫持（4.19+ 推荐）；syscall_table＝改系统调用表（3.x~4.14 推荐）"
+        required: true
+        default: "branch_link"
+        type: choice
+        options:
+          - branch_link
+          - syscall_table
       # ---------- 工具链 ----------
       clang_branch:
         description: "clang 分支"
@@ -111,6 +124,8 @@ jobs:
           KSU_VERSION: ${{ inputs.ksu_version }}
           KSU_MODE: ${{ inputs.ksu_mode }}
           KSU_VERSION_CODE: ${{ inputs.ksu_version_code }}
+          KSU_SUKISU_TAG: ${{ inputs.sukisu_branch }}
+          KSU_SUKISU_HOOK: ${{ inputs.sukisu_hook }}
           CLANG_BRANCH: ${{ inputs.clang_branch }}
           CLANG_VERSION: ${{ inputs.clang_version }}
           JOBS: ${{ inputs.jobs }}
