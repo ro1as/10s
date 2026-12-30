@@ -263,22 +263,40 @@ if [ -n "$KSU_VERSION_CODE" ]; then
 fi
 
 # ------------------------------------------------------------------ 4.x 兼容补丁
-# SukiSU-Nova 的 MODULE_IMPORT_NS() 是 5.4 才引入的宏，4.19/4.14 上会直接报
-# "a parameter list without types is only allowed in a function definition"，编译中断。
+# SukiSU-Nova 是按新内核写的，4.19 上有几处直接编译不过：
+#   1) MODULE_IMPORT_NS() 是 5.4 才引入的宏
+#   2) 一批头文件 4.19 里还不存在（linux/pgtable.h、minmax.h、hex.h、
+#      static_key.h、unaligned.h、set_memory.h），要换成 4.19 里的等价头
 if [ "$KSU_MODE" = sukisu ] && [ -d "$KSU_DIR/kernel" ]; then
   python3 - "$KSU_DIR/kernel" "$KVER" <<'PY'
 import sys, os, re
+
 root, kver = sys.argv[1], sys.argv[2]
 try:
     major, minor = (int(x) for x in kver.split('.')[:2])
 except Exception:
     sys.exit(0)
 if (major, minor) >= (5, 4):
-    print('    内核 >= 5.4，MODULE_IMPORT_NS 可用，无需补丁')
+    print('    内核 >= 5.4，跳过 4.x 兼容补丁')
     sys.exit(0)
-pat = re.compile(r'(?m)^(\s*)MODULE_IMPORT_NS\([^)]*\);\s*$')
-n = 0
+
+# 4.19 里不存在的头文件 -> 等价头
+HEADER_MAP = {
+    'linux/pgtable.h':    'asm/pgtable.h',
+    'linux/minmax.h':     'linux/kernel.h',
+    'linux/hex.h':        'linux/kernel.h',
+    'linux/static_key.h': 'linux/jump_label.h',
+    'linux/unaligned.h':  'asm/unaligned.h',
+    'linux/set_memory.h': 'asm/set_memory.h',
+}
+
+mac_pat = re.compile(r'(?m)^(\s*)MODULE_IMPORT_NS\([^)]*\);\s*$')
+hdr_pat = re.compile(r'#include\s+<([a-z0-9_/]+\.h)>')
+
+fixed_files, fixed_mac, fixed_hdr = set(), 0, 0
 for dirpath, _, files in os.walk(root):
+    if 'nolibc' in dirpath:      # preinit 的 libc 不参与内核编译
+        continue
     for fn in files:
         if not fn.endswith(('.c', '.h')):
             continue
@@ -287,14 +305,30 @@ for dirpath, _, files in os.walk(root):
             s = open(p, errors='ignore').read()
         except OSError:
             continue
-        if 'MODULE_IMPORT_NS' not in s:
-            continue
-        new = pat.sub(r'\1/* MODULE_IMPORT_NS 需要 5.4+，4.x 上注释掉 */', s)
-        if new != s:
-            open(p, 'w').write(new)
-            n += 1
-            print('    已打补丁', os.path.relpath(p, root))
-print('    共修 %d 个文件' % n)
+        orig = s
+
+        new, cnt = mac_pat.subn(r'\1/* MODULE_IMPORT_NS 需要 5.4+，4.x 上注释掉 */', s)
+        if cnt:
+            s = new
+            fixed_mac += cnt
+
+        def repl(m):
+            global fixed_hdr
+            name = m.group(1)
+            if name in HEADER_MAP:
+                fixed_hdr += 1
+                return '#include <%s>  /* 4.x 兼容：原为 %s */' % (HEADER_MAP[name], name)
+            return m.group(0)
+
+        s = hdr_pat.sub(repl, s)
+        if s != orig:
+            open(p, 'w').write(s)
+            fixed_files.add(os.path.relpath(p, root))
+
+for f in sorted(fixed_files):
+    print('    已打补丁', f)
+print('    共修 %d 个文件（MODULE_IMPORT_NS %d 处，头文件替换 %d 处）'
+      % (len(fixed_files), fixed_mac, fixed_hdr))
 PY
 fi
 
