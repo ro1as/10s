@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# ==========================================================================
+#  小米10S（thyme）Linux 4.19 内核 + KernelSU 免交互编译脚本
+#  可用于 GitHub Actions，也可在任意 Linux / WSL 机器上直接跑
+#
+#  最快上手：  ./scripts/build-kernel.sh
+#  换方案：    KSU_MODE=manual ./scripts/build-kernel.sh
+#  固定版本串：KERNEL_LOCALVERSION=-g4255a1a ./scripts/build-kernel.sh
+# ==========================================================================
+set -euo pipefail
+
+log()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+ok()   { printf '    \033[1;32m✓ %s\033[0m\n' "$*"; }
+warn() { printf '    \033[1;33m! %s\033[0m\n' "$*"; }
+die()  { printf '\n\033[1;31m==> 中止：%s\033[0m\n' "$*" >&2; exit 1; }
+
+# ------------------------------------------------------------------ 配置项
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+: "${WORKDIR:=$ROOT/work}"
+
+: "${KERNEL_REPO:=https://github.com/MiCode/Xiaomi_Kernel_OpenSource}"
+: "${KERNEL_BRANCH:=alioth-r-oss}"
+: "${DEFCONFIG:=vendor/thyme_user_defconfig}"
+
+: "${KSU_REPO:=https://github.com/tiann/KernelSU}"
+: "${KSU_VERSION:=v0.9.5}"
+: "${KSU_MODE:=kprobe}"        # kprobe（官方推荐） | manual（改源码，kprobe 失效时用） | none（纯内核不出问题排查用）
+
+: "${CLANG_BRANCH:=android11-release}"
+: "${CLANG_VERSION:=r377782c}"
+: "${GCC_BRANCH:=android10-release}"
+: "${GCC_SUBDIR:=aarch64/aarch64-linux-android-4.9}"
+
+: "${KERNEL_LOCALVERSION:=}"   # 例：-g4255a1a，用于让内核版本串与官方一致（决定 /vendor 模块能否加载）
+: "${LOCALVERSION_PREFIX:=}"   # 例：-perf；把 defconfig 里的 CONFIG_LOCALVERSION 改成与手机一致的前缀
+: "${JOBS:=$(nproc)}"
+: "${OUT:=out}"
+
+export ARCH=arm64 SUBARCH=arm64
+
+KERNEL_NAME="${KERNEL_REPO##*/}"
+KSRC="$WORKDIR/$KERNEL_NAME-$KERNEL_BRANCH"
+TOOLCHAIN="$WORKDIR/toolchain"
+LOGS="$WORKDIR/logs"
+GSO="https://android.googlesource.com/platform/prebuilts"
+mkdir -p "$TOOLCHAIN" "$LOGS"
+
+# CSV 取一个可用的下载地址（curl 失败自动换下一个）
+download() { # $1=保存路径  $2..=候选 URL
+  local out=$1; shift
+  [ -s "$out" ] && { ok "已缓存 $(basename "$out")"; return 0; }
+  local url
+  for url in "$@"; do
+    echo "    下载 $url"
+    if curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 1800 \
+            -o "$out.part" "$url"; then
+      mv -f "$out.part" "$out"; return 0
+    fi
+    rm -f "$out.part"
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------ 前置检查
+log "环境检查"
+[ "$(uname -m)" = "x86_64" ] || die "只支持 x86_64 主机（当前 $(uname -m)）"
+for c in git make gcc curl tar python3 bc; do command -v "$c" >/dev/null || die "缺少命令：$c"; done
+AVAIL_G=$(df -Pk "$WORKDIR" | awk 'NR==2{print int($4/1048576)}')
+echo "    可用磁盘 ${AVAIL_G}G，编译线程 $JOBS"
+if [ "$AVAIL_G" -lt 18 ]; then warn "磁盘不足 18G，4.19 全量编译有可能中途写满"; fi
+case "$KSU_MODE" in kprobe|manual|none) ;; *) die "KSU_MODE 只能是 kprobe / manual / none";; esac
+if [ -n "$KERNEL_LOCALVERSION" ] && [ "${KERNEL_LOCALVERSION:0:1}" != "-" ]; then
+  die "KERNEL_LOCALVERSION 要以 - 开头，例如 -g4255a1a"
+fi
+
+# ------------------------------------------------------------------ 工具链
+log "准备 Clang $CLANG_VERSION"
+CLANG_DIR="$TOOLCHAIN/clang-$CLANG_VERSION"
+CLANG_TGZ="$TOOLCHAIN/clang-$CLANG_VERSION.tar.gz"
+if [ ! -x "$CLANG_DIR/bin/clang" ]; then
+  download "$CLANG_TGZ" \
+    "$GSO/clang/host/linux-x86/+archive/refs/heads/$CLANG_BRANCH/clang-$CLANG_VERSION.tar.gz" \
+    "$GSO/clang/host/linux-x86/+archive/refs/tags/$CLANG_BRANCH/clang-$CLANG_VERSION.tar.gz" \
+    || die "Clang 下载失败：android.googlesource.com 不可达"
+  mkdir -p "$CLANG_DIR"
+  tar -C "$CLANG_DIR" -xzf "$CLANG_TGZ"
+  rm -f "$CLANG_TGZ"
+fi
+ok "$("$CLANG_DIR/bin/clang" --version | head -1)"
+
+log "准备 64 位 GCC 交叉编译器（供 ld/as 使用）"
+GCC_DIR="$TOOLCHAIN/gcc-$GCC_BRANCH"
+GCC_TGZ="$TOOLCHAIN/gcc-$GCC_BRANCH.tar.gz"
+if [ ! -d "$GCC_DIR/bin" ]; then
+  download "$GCC_TGZ" \
+    "$GSO/gcc/linux-x86/$GCC_SUBDIR/+archive/refs/heads/$GCC_BRANCH.tar.gz" \
+    "$GSO/gcc/linux-x86/$GCC_SUBDIR/+archive/refs/tags/$GCC_BRANCH.tar.gz" \
+    || die "GCC 交叉编译器下载失败"
+  mkdir -p "$GCC_DIR"
+  tar -C "$GCC_DIR" -xzf "$GCC_TGZ"
+  rm -f "$GCC_TGZ"
+fi
+
+# 交叉前缀在不同版本的 prebuilt 里名字不同，自动探一下
+CROSS_COMPILE=""
+for p in aarch64-linux-androidkernel- aarch64-linux-android-; do
+  if [ -x "$GCC_DIR/bin/${p}gcc" ]; then CROSS_COMPILE=$p; break; fi
+done
+if [ -z "$CROSS_COMPILE" ]; then
+  for p in aarch64-linux-androidkernel- aarch64-linux-android-; do
+    if [ -x "$CLANG_DIR/bin/${p}gcc" ] || [ -x "$CLANG_DIR/bin/${p}ld" ]; then CROSS_COMPILE=$p; break; fi
+  done
+fi
+if [ -z "$CROSS_COMPILE" ]; then die "找不到 aarch64 交叉工具前缀，请检查 GCC 包内容"; fi
+ok "CROSS_COMPILE=$CROSS_COMPILE  CLANG_TRIPLE=aarch64-linux-gnu-"
+
+# ------------------------------------------------------------------ 内核源码
+log "获取内核源码 $KERNEL_BRANCH"
+if [ ! -d "$KSRC/.git" ]; then
+  git clone --depth=1 --single-branch -b "$KERNEL_BRANCH" "$KERNEL_REPO" "$KSRC" \
+    || die "内核源码克隆失败"
+fi
+[ -f "$KSRC/arch/arm64/configs/$DEFCONFIG" ] || die "找不到 $DEFCONFIG"
+ok "$(sed -n 's/^VERSION = /Linux /p;s/^PATCHLEVEL = /./p;s/^SUBLEVEL = /./p' "$KSRC/Makefile" | tr -d '\n')"
+
+# 固定内核版本串（不加这一步，版本串会变成 4.19.113-perf-gxxxxxxx-dirty，/vendor 里的闭源模块会因为
+# vermagic 不一致而拒绝加载，表现就是 WiFi / 相机 / 指纹不可用，但能开机）
+if [ -n "$KERNEL_LOCALVERSION" ]; then
+  printf '%s' "$KERNEL_LOCALVERSION" > "$KSRC/.scmversion"
+  ok "内核版本串固定为 4.19.113-perf$KERNEL_LOCALVERSION"
+else
+  rm -f "$KSRC/.scmversion"
+  warn "未指定 KERNEL_LOCALVERSION，版本串将由 git 生成，可能带 -dirty 后缀"
+fi
+
+# ------------------------------------------------------------------ KernelSU
+CONFIG_VALS=()
+if [ "$KSU_MODE" != none ]; then
+  log "集成 KernelSU $KSU_VERSION（模式：$KSU_MODE）"
+  KSU_DIR="$WORKDIR/KernelSU"
+  if [ ! -d "$KSU_DIR/.git" ]; then
+    # 不浅克隆：KernelSU 用自己的 commit 计数生成版本号，浅克隆会退化成固定值
+    git clone -b "$KSU_VERSION" "$KSU_REPO" "$KSU_DIR" || die "KernelSU 源码克隆失败"
+  fi
+  ok "KernelSU $(git -C "$KSU_DIR" describe --tags --always)"
+
+  DRV="$KSRC/drivers"
+  rm -f "$DRV/kernelsu"
+  ln -sfn "$(realpath --relative-to="$DRV" "$KSU_DIR/kernel")" "$DRV/kernelsu"
+  grep -q 'kernelsu' "$DRV/Makefile" || printf '\nobj-$(CONFIG_KSU)\t+= kernelsu/\n' >> "$DRV/Makefile"
+  if ! grep -q 'drivers/kernelsu/Kconfig' "$DRV/Kconfig"; then
+    python3 - "$DRV/Kconfig" <<'PY'
+import sys
+p = sys.argv[1]
+lines = open(p).read().splitlines(True)
+idx = max(i for i, l in enumerate(lines) if l.strip() == 'endmenu')
+lines.insert(idx, 'source "drivers/kernelsu/Kconfig"\n')
+open(p, 'w').writelines(lines)
+PY
+  fi
+  ok "已挂载 drivers/kernelsu 并改好 drivers/Makefile、drivers/Kconfig"
+
+  CONFIG_VALS+=("KSU=y")
+  if [ "$KSU_MODE" = kprobe ]; then
+    CONFIG_VALS+=("KPROBES=y" "KPROBE_EVENTS=y")
+  else
+    # 手动集成模式必须关掉 kprobe：KernelSU 的 ksud.c 用 #ifdef CONFIG_KPROBES 二选一决定用哪套钩子
+    CONFIG_VALS+=("KPROBES=n" "KPROBE_EVENTS=n")
+  fi
+fi
+CONFIG_VALS+=("MODULES=y" "OVERLAY_FS=y")   # KPROBES 依赖 MODULES；KernelSU 的 Kconfig 依赖 OVERLAY_FS
+if [ "$KSU_MODE" = none ]; then
+  CONFIG_VALS+=("KSU=n")                    # 有些第三方树 defconfig 里预置了 CONFIG_KSU=y，none 模式要显式关掉
+fi
+
+log "改写 defconfig"
+SETDEF="$KSRC/arch/arm64/configs/$DEFCONFIG"
+for kv in "${CONFIG_VALS[@]}"; do
+  sym=${kv%%=*}; val=${kv#*=}
+  if [ "$val" = n ]; then
+    if grep -qE "^CONFIG_${sym}=" "$SETDEF"; then
+      sed -i "s|^CONFIG_${sym}=.*|# CONFIG_${sym} is not set|" "$SETDEF"
+    elif ! grep -qE "^# CONFIG_${sym} is not set" "$SETDEF"; then
+      printf '# CONFIG_%s is not set\n' "$sym" >> "$SETDEF"
+    fi
+  else
+    if grep -qE "^CONFIG_${sym}=" "$SETDEF"; then
+      sed -i "s|^CONFIG_${sym}=.*|CONFIG_${sym}=${val}|" "$SETDEF"
+    elif grep -qE "^# CONFIG_${sym} is not set" "$SETDEF"; then
+      sed -i "s|^# CONFIG_${sym} is not set|CONFIG_${sym}=${val}|" "$SETDEF"
+    else
+      printf 'CONFIG_%s=%s\n' "$sym" "$val" >> "$SETDEF"
+    fi
+  fi
+  ok "CONFIG_$sym=$val"
+done
+
+# 把 defconfig 里的 CONFIG_LOCALVERSION 改成与手机一致的前缀（如官方 HyperOS 的 -perf）
+if [ -n "$LOCALVERSION_PREFIX" ]; then
+  if grep -qE '^CONFIG_LOCALVERSION=' "$SETDEF"; then
+    sed -i "s|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION=\"${LOCALVERSION_PREFIX}\"|" "$SETDEF"
+  else
+    printf 'CONFIG_LOCALVERSION="%s"\n' "$LOCALVERSION_PREFIX" >> "$SETDEF"
+  fi
+  ok "CONFIG_LOCALVERSION=\"$LOCALVERSION_PREFIX\""
+fi
+
+# 手动集成模式：往内核源码里插 KernelSU 钩子（kprobe 模式不需要改任何源码）
+if [ "$KSU_MODE" = manual ]; then
+  log "打内核源码补丁（manual 模式）"
+  python3 - "$KSRC" <<'PY'
+import sys, os
+src = sys.argv[1]
+
+def patch(rel, extern, anchor_decl, call, anchor_call):
+    path = os.path.join(src, rel)
+    text = open(path).read()
+    if 'ksu_' in text:
+        print('    跳过 %s（已打过补丁）' % rel); return
+    lines = text.splitlines(True)
+
+    def find(snippet, what):
+        for i, l in enumerate(lines):
+            if snippet in l:
+                return i
+        raise SystemExit('找不到锚点（%s）：%s' % (what, rel))
+
+    i = find(anchor_decl, 'extern')
+    lines.insert(i, extern)
+    j = find(anchor_call, 'call')
+    lines.insert(j, call)
+    open(path, 'w').writelines(lines)
+    print('    已插入 %s' % rel)
+
+patch('fs/exec.c',
+'''#ifdef CONFIG_KSU
+extern bool ksu_execveat_hook __read_mostly;
+extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
+			       void *envp, int *flags);
+extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
+					void *argv, void *envp, int *flags);
+#endif
+''',
+'static int do_execveat_common(int fd, struct filename *filename,',
+'''#ifdef CONFIG_KSU
+	if (unlikely(ksu_execveat_hook))
+		ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+	else
+		ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
+#endif
+''',
+'return __do_execve_file(fd, filename, argv, envp, flags, NULL);')
+
+patch('fs/open.c',
+'''#ifdef CONFIG_KSU
+extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode,
+				int *flags);
+#endif
+''',
+'long do_faccessat(int dfd, const char __user *filename, int mode)',
+'''#ifdef CONFIG_KSU
+	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
+#endif
+''',
+"if (mode & ~S_IRWXO)")
+
+patch('fs/read_write.c',
+'''#ifdef CONFIG_KSU
+extern bool ksu_vfs_read_hook __read_mostly;
+extern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,
+			       size_t *count_ptr, loff_t **pos);
+#endif
+''',
+'ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)',
+'''#ifdef CONFIG_KSU
+	if (unlikely(ksu_vfs_read_hook))
+		ksu_handle_vfs_read(&file, &buf, &count, &pos);
+#endif
+''',
+'if (!(file->f_mode & FMODE_READ))')
+
+patch('fs/stat.c',
+'''#ifdef CONFIG_KSU
+extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+#endif
+''',
+'EXPORT_SYMBOL(vfs_statx_fd);',
+'''#ifdef CONFIG_KSU
+	ksu_handle_stat(&dfd, &filename, &flags);
+#endif
+''',
+'if ((flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT |')
+
+patch('drivers/input/input.c',
+'''#ifdef CONFIG_KSU
+extern bool ksu_input_hook __read_mostly;
+extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);
+#endif
+''',
+'static void input_handle_event(struct input_dev *dev,',
+'''#ifdef CONFIG_KSU
+	if (unlikely(ksu_input_hook))
+		ksu_handle_input_handle_event(&type, &code, &value);
+#endif
+''',
+'if (disposition != INPUT_IGNORE_EVENT && type != EV_SYN)')
+PY
+fi
+
+# ------------------------------------------------------------------ 编译
+log "生成 .config"
+cd "$KSRC"
+export PATH="$CLANG_DIR/bin:$GCC_DIR/bin:$PATH"
+MAKE_BASE=(make -j"$JOBS" O="$OUT" ARCH=arm64 SUBARCH=arm64
+           CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE="$CROSS_COMPILE")
+
+"${MAKE_BASE[@]}" "$DEFCONFIG" 2>&1 | tee "$LOGS/defconfig.log" | tail -5
+
+log "检查关键配置项是否真的生效"
+CFG="$OUT/.config"
+for kv in "${CONFIG_VALS[@]}"; do
+  sym=${kv%%=*}; val=${kv#*=}
+  if [ "$val" = n ]; then
+    grep -qE "^# CONFIG_${sym} is not set" "$CFG" || warn "CONFIG_$sym 期望为 n 但不是"
+  else
+    grep -qE "^CONFIG_${sym}=${val}" "$CFG" || die "CONFIG_$sym 没有生效（当前：$(grep -E "CONFIG_${sym}" "$CFG" || echo 未定义)）"
+  fi
+done
+if [ "$KSU_MODE" != none ]; then
+  grep -qE '^CONFIG_KSU=[ym]' "$CFG" || die "CONFIG_KSU 没有生效"
+fi
+ok "配置检查通过"
+
+log "编译 Image.gz（$JOBS 线程，4.19 首次编译约 40–90 分钟）"
+set +e
+"${MAKE_BASE[@]}" Image.gz 2>&1 | tee "$LOGS/build.log"
+rc=${PIPESTATUS[0]}
+set -e
+if [ "$rc" != 0 ]; then
+  echo
+  grep -nE "error:|Error [0-9]+|\*\*\*" "$LOGS/build.log" | tail -20 || true
+  die "编译失败，完整日志见 $LOGS/build.log"
+fi
+
+log "附带产物：dtb 与 Image.gz-dtb（可选，失败不影响 Image.gz）"
+"${MAKE_BASE[@]}" dtbs >"$LOGS/dtbs.log" 2>&1 || warn "dtbs 编译失败（见 dtbs.log），跳过"
+"${MAKE_BASE[@]}" Image.gz-dtb >"$LOGS/imgdtb.log" 2>&1 || warn "Image.gz-dtb 未生成（本内核树可能不需要，跳过）"
+
+log "编译完成"
+BOOTDIR="$KSRC/$OUT/arch/arm64/boot"
+for f in Image Image.gz Image.gz-dtb; do
+  [ -f "$BOOTDIR/$f" ] && printf '    %-14s %8s  %s\n' "$f" \
+    "$(du -h "$BOOTDIR/$f" | cut -f1)" "$(sha256sum "$BOOTDIR/$f" | cut -c1-16)" || :
+done
+if [ -f "$BOOTDIR/Image.gz-dtb" ]; then
+  ok "Image.gz-dtb 已生成，重打包时优先用它"
+else
+  warn "没有 Image.gz-dtb，重打包时用 Image.gz 配原始 boot.img 里的 dtb"
+fi
+echo
+KSUVER_LINE="$(grep -oE 'KernelSU version: [0-9]+' "$LOGS/build.log" | tail -1 || true)"
+if [ -n "$KSUVER_LINE" ]; then echo "    $KSUVER_LINE（KernelSU 内部版本号）"; fi
+echo "    内核版本串： $(cat "$OUT/include/config/kernel.release" 2>/dev/null || echo 未知)"
+echo "    产物目录：   $BOOTDIR"
