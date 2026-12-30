@@ -38,7 +38,7 @@ on:
         default: "v0.9.5"
         type: string
       ksu_mode:
-        description: "auto＝树里自带就用自带的、没有才注入官方（推荐）；kprobe/manual 强制注入官方版；none 只编内核"
+        description: "auto＝用树里自带的；kprobe/manual 注入官方 KSU；sukisu 注入 SukiSU-Nova 内核代码（配 Nova 管理器）；none 只编内核"
         required: true
         default: "auto"
         type: choice
@@ -47,7 +47,13 @@ on:
           - builtin
           - kprobe
           - manual
+          - sukisu
           - none
+      ksu_version_code:
+        description: "固定内核上报的 KernelSU 版本号（浅克隆会被算成 1，管理器会判为未安装）。SukiSU-Nova v3.0.0 填 35000；KernelSU v0.9.5 填 11872"
+        required: false
+        default: ""
+        type: string
       # ---------- 工具链 ----------
       clang_branch:
         description: "clang 分支"
@@ -104,6 +110,7 @@ jobs:
           KERNEL_LOCALVERSION: ${{ inputs.kernel_localversion }}
           KSU_VERSION: ${{ inputs.ksu_version }}
           KSU_MODE: ${{ inputs.ksu_mode }}
+          KSU_VERSION_CODE: ${{ inputs.ksu_version_code }}
           CLANG_BRANCH: ${{ inputs.clang_branch }}
           CLANG_VERSION: ${{ inputs.clang_version }}
           JOBS: ${{ inputs.jobs }}
