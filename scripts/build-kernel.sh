@@ -3,8 +3,8 @@
 #  小米10S（thyme）Linux 4.19 内核 + KernelSU 免交互编译脚本
 #  可用于 GitHub Actions，也可在任意 Linux / WSL 机器上直接跑
 #
-#  最快上手：  ./scripts/build-kernel.sh
-#  换方案：    KSU_MODE=manual ./scripts/build-kernel.sh
+#  最快上手：  ./scripts/build-kernel.sh          （KSU_MODE=auto，树里自带就用自带的）
+#  强制注入官方版：KSU_MODE=kprobe ./scripts/build-kernel.sh
 #  固定版本串：KERNEL_LOCALVERSION=-g4255a1a ./scripts/build-kernel.sh
 # ==========================================================================
 set -euo pipefail
@@ -24,7 +24,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 : "${KSU_REPO:=https://github.com/tiann/KernelSU}"
 : "${KSU_VERSION:=v0.9.5}"
-: "${KSU_MODE:=kprobe}"        # kprobe（官方推荐） | manual（改源码，kprobe 失效时用） | none（纯内核不出问题排查用）
+# auto：树里自带 KernelSU 就用自带的，没有才注入官方的（默认，最不容易翻车）
+# builtin：只用树里自带的那份，不注入
+# kprobe：注入官方版 + kprobe 钩子（会先摘掉树里自带的，避免重复定义）
+# manual：注入官方版 + 改源码插钩子（kprobe 卡开机时用）
+# none：不启用 KernelSU，只编内核排查问题
+: "${KSU_MODE:=auto}"
 
 : "${CLANG_BRANCH:=android11-release}"
 : "${CLANG_VERSION:=r377782c}"
@@ -68,7 +73,7 @@ for c in git make gcc curl tar python3 bc; do command -v "$c" >/dev/null || die 
 AVAIL_G=$(df -Pk "$WORKDIR" | awk 'NR==2{print int($4/1048576)}')
 echo "    可用磁盘 ${AVAIL_G}G，编译线程 $JOBS"
 if [ "$AVAIL_G" -lt 18 ]; then warn "磁盘不足 18G，4.19 全量编译有可能中途写满"; fi
-case "$KSU_MODE" in kprobe|manual|none) ;; *) die "KSU_MODE 只能是 kprobe / manual / none";; esac
+case "$KSU_MODE" in auto|builtin|kprobe|manual|none) ;; *) die "KSU_MODE 只能是 auto / builtin / kprobe / manual / none";; esac
 if [ -n "$KERNEL_LOCALVERSION" ] && [ "${KERNEL_LOCALVERSION:0:1}" != "-" ]; then
   die "KERNEL_LOCALVERSION 要以 - 开头，例如 -g4255a1a"
 fi
@@ -121,22 +126,62 @@ if [ ! -d "$KSRC/.git" ]; then
     || die "内核源码克隆失败"
 fi
 [ -f "$KSRC/arch/arm64/configs/$DEFCONFIG" ] || die "找不到 $DEFCONFIG"
-ok "$(sed -n 's/^VERSION = /Linux /p;s/^PATCHLEVEL = /./p;s/^SUBLEVEL = /./p' "$KSRC/Makefile" | tr -d '\n')"
+KVER="$(sed -n 's/^VERSION = //p' "$KSRC/Makefile")$(sed -n 's/^PATCHLEVEL = /./p' "$KSRC/Makefile")$(sed -n 's/^SUBLEVEL = /./p' "$KSRC/Makefile")"
+ok "内核版本 Linux $KVER"
 
-# 固定内核版本串（不加这一步，版本串会变成 4.19.113-perf-gxxxxxxx-dirty，/vendor 里的闭源模块会因为
+# 第三方内核树经常已经把 KernelSU 塞进源码里（drivers/staging/ksu 之类）。
+# 这种情况下再注入一份官方 KernelSU，会出现同名函数重复定义（multiple definition）导致链接失败，
+# 所以先探测，auto 模式自动改用树内自带的。
+KSU_BUNDLED=""
+for p in drivers/staging/ksu drivers/kernelsu KernelSU kernel/KernelSU; do
+  if [ -f "$KSRC/$p/Kconfig" ] || [ -f "$KSRC/$p/kernel/Makefile" ]; then KSU_BUNDLED="$p"; break; fi
+done
+if [ -n "$KSU_BUNDLED" ]; then ok "检测到源码树自带 KernelSU：$KSU_BUNDLED"; fi
+if [ "$KSU_MODE" = auto ]; then
+  if [ -n "$KSU_BUNDLED" ]; then KSU_MODE=builtin; else KSU_MODE=kprobe; fi
+  ok "KSU_MODE=auto 自动判定为：$KSU_MODE"
+fi
+
+# 固定内核版本串（不加这一步，版本串会变成 $KVER-perf-gxxxxxxx-dirty，/vendor 里的闭源模块因为
 # vermagic 不一致而拒绝加载，表现就是 WiFi / 相机 / 指纹不可用，但能开机）
 if [ -n "$KERNEL_LOCALVERSION" ]; then
   printf '%s' "$KERNEL_LOCALVERSION" > "$KSRC/.scmversion"
-  ok "内核版本串固定为 4.19.113-perf$KERNEL_LOCALVERSION"
+  ok "内核版本串固定为 ${KVER}${LOCALVERSION_PREFIX}${KERNEL_LOCALVERSION}"
 else
   rm -f "$KSRC/.scmversion"
-  warn "未指定 KERNEL_LOCALVERSION，版本串将由 git 生成，可能带 -dirty 后缀"
+  warn "未指定 KERNEL_LOCALVERSION，版本串将由 git 生成，可能多一个 -dirty 后缀"
 fi
 
 # ------------------------------------------------------------------ KernelSU
 CONFIG_VALS=()
-if [ "$KSU_MODE" != none ]; then
-  log "集成 KernelSU $KSU_VERSION（模式：$KSU_MODE）"
+
+# 先把树里自带的 KernelSU 摘掉（只有 builtin 以外的模式才需要），否则两份代码同名函数会重复定义
+if [ -n "$KSU_BUNDLED" ] && [ "$KSU_MODE" != builtin ] && [ "$KSU_MODE" != none ]; then
+  log "摘掉源码树自带的 KernelSU（$KSU_BUNDLED），改用官方 $KSU_VERSION"
+  rm -rf "$KSRC/$KSU_BUNDLED"
+  grep -rn "CONFIG_KSU).*\+= *ksu/\|CONFIG_KSU).*staging/ksu" "$KSRC/drivers/Makefile" "$KSRC/drivers/staging/Makefile" 2>/dev/null \
+    | cut -d: -f1 | sort -u | while read -r mf; do
+      sed -i '/CONFIG_KSU.*+= *ksu\/$/d' "$mf"
+      echo "    已清理 $mf 的 ksu 挂载行"
+    done
+  for kc in "$KSRC/drivers/Kconfig" "$KSRC/drivers/staging/Kconfig"; do
+    if [ -f "$kc" ]; then sed -i '/source ".*ksu\/Kconfig"/d' "$kc"; fi
+  done
+  ok "已摘除树内 KernelSU 及其 Makefile/Kconfig 挂载"
+fi
+
+if [ "$KSU_MODE" = builtin ]; then
+  log "使用源码树自带的 KernelSU（$KSU_BUNDLED）"
+  CONFIG_VALS+=("KSU=y")
+  # 树内 Kconfig 如果声明了 depends on KPROBES，就把它打开（kprobe 是这份代码的主钩子）
+  if grep -q 'depends on KPROBES' "$KSRC/$KSU_BUNDLED/Kconfig" 2>/dev/null; then
+    CONFIG_VALS+=("KPROBES=y")
+  fi
+  ok "不再注入官方 KernelSU，版本随源码树（内核侧已内置）"
+fi
+
+if [ "$KSU_MODE" = kprobe ] || [ "$KSU_MODE" = manual ]; then
+  log "集成官方 KernelSU $KSU_VERSION（模式：$KSU_MODE）"
   KSU_DIR="$WORKDIR/KernelSU"
   if [ ! -d "$KSU_DIR/.git" ]; then
     # 不浅克隆：KernelSU 用自己的 commit 计数生成版本号，浅克隆会退化成固定值
@@ -168,9 +213,10 @@ PY
     CONFIG_VALS+=("KPROBES=n" "KPROBE_EVENTS=n")
   fi
 fi
+
 CONFIG_VALS+=("MODULES=y" "OVERLAY_FS=y")   # KPROBES 依赖 MODULES；KernelSU 的 Kconfig 依赖 OVERLAY_FS
 if [ "$KSU_MODE" = none ]; then
-  CONFIG_VALS+=("KSU=n")                    # 有些第三方树 defconfig 里预置了 CONFIG_KSU=y，none 模式要显式关掉
+  CONFIG_VALS+=("KSU=n")                    # 第三方树常预置 CONFIG_KSU=y，none 模式要显式关掉
 fi
 
 log "改写 defconfig"
@@ -360,5 +406,10 @@ fi
 echo
 KSUVER_LINE="$(grep -oE 'KernelSU version: [0-9]+' "$LOGS/build.log" | tail -1 || true)"
 if [ -n "$KSUVER_LINE" ]; then echo "    $KSUVER_LINE（KernelSU 内部版本号）"; fi
+case "$KSU_MODE" in
+  builtin)        echo "    KernelSU：使用源码树自带（$KSU_BUNDLED）" ;;
+  kprobe|manual)  echo "    KernelSU：官方 $KSU_VERSION（$KSU_MODE 模式）" ;;
+  none)           echo "    KernelSU：未启用（纯内核）" ;;
+esac
 echo "    内核版本串： $(cat "$OUT/include/config/kernel.release" 2>/dev/null || echo 未知)"
 echo "    产物目录：   $BOOTDIR"
