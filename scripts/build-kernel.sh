@@ -29,11 +29,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # kprobe：注入官方版 + kprobe 钩子（会先摘掉树里自带的，避免重复定义）
 # manual：注入官方版 + 改源码插钩子（kprobe 卡开机时用）
 # sukisu：注入 SukiSU-Nova 的内核代码（配 SukiSU-Nova 管理器，功能最全）
+#         默认用它的 builtin-new 分支——这一支才是给非 GKI 老内核（3.x~4.19）准备的
 # none：不启用 KernelSU，只编内核排查问题
 : "${KSU_MODE:=auto}"
 : "${KSU_VERSION_CODE:=}"      # 例：35000。固定内核上报的 KernelSU 版本号，浅克隆时必须显式指定
 : "${KSU_SUKISU_REPO:=https://github.com/SukiSU-Nova/SukiSU-Nova}"
-: "${KSU_SUKISU_TAG:=v3.0.0}"  # SukiSU-Nova 的 tag
+: "${KSU_SUKISU_TAG:=builtin-new}"   # builtin-new=非 GKI 兼容分支；填 v3.0.0 则用 main 分支（只适合 5.10+）
+: "${KSU_SUKISU_HOOK:=branch_link}"  # branch_link（4.19+ ARM64 推荐）/ syscall_table（3.x~4.14 推荐）
 
 : "${CLANG_BRANCH:=android11-release}"
 : "${CLANG_VERSION:=r377782c}"
@@ -193,10 +195,16 @@ if [ "$KSU_MODE" = kprobe ] || [ "$KSU_MODE" = manual ] || [ "$KSU_MODE" = sukis
   log "集成 $KSU_NAME_EFF $KSU_TAG_EFF（模式：$KSU_MODE）"
   KSU_DIR="$WORKDIR/KernelSU"
   if [ ! -d "$KSU_DIR/.git" ]; then
-    # 不浅克隆：内核侧的版本号由 git 提交数算出，浅克隆会退化成 1，管理器会判定内核不可用
-    git clone -b "$KSU_TAG_EFF" "$KSU_REPO_EFF" "$KSU_DIR" || die "$KSU_NAME_EFF 源码克隆失败"
+    # sukisu 走浅克隆即可：builtin-new 的版本号来自 GitHub API 的提交数，不依赖本地 git 历史
+    if [ "$KSU_MODE" = sukisu ]; then
+      git clone --depth=1 -b "$KSU_TAG_EFF" "$KSU_REPO_EFF" "$KSU_DIR" \
+        || die "$KSU_NAME_EFF 源码克隆失败（分支 $KSU_TAG_EFF）"
+    else
+      # 官方 KernelSU 的版本号由 git 提交数算出，浅克隆会退化成 1，管理器会判定内核不可用
+      git clone -b "$KSU_TAG_EFF" "$KSU_REPO_EFF" "$KSU_DIR" || die "$KSU_NAME_EFF 源码克隆失败"
+    fi
   fi
-  ok "$KSU_NAME_EFF $(git -C "$KSU_DIR" describe --tags --always) ，提交数 $(git -C "$KSU_DIR" rev-list --count HEAD)"
+  ok "$KSU_NAME_EFF $(git -C "$KSU_DIR" describe --tags --always 2>/dev/null || echo "$KSU_TAG_EFF")"
 
   DRV="$KSRC/drivers"
   rm -f "$DRV/kernelsu"
@@ -215,10 +223,18 @@ PY
   ok "已挂载 drivers/kernelsu 并改好 drivers/Makefile、drivers/Kconfig"
 
   CONFIG_VALS+=("KSU=y")
-  if [ "$KSU_MODE" = kprobe ] || [ "$KSU_MODE" = sukisu ]; then
+  if [ "$KSU_MODE" = sukisu ]; then
+    # builtin-new：不用 kprobe，靠 ARM64 分支指令劫持（或 syscall 表替换）+ LSM 钩子
+    case "$KSU_SUKISU_HOOK" in
+      branch_link)   CONFIG_VALS+=("KSU_HACK_ARM64_BRANCH_LINK=y" "KSU_TAMPER_SYSCALL_TABLE=n") ;;
+      syscall_table) CONFIG_VALS+=("KSU_TAMPER_SYSCALL_TABLE=y" "KSU_HACK_ARM64_BRANCH_LINK=n") ;;
+      *) die "KSU_SUKISU_HOOK 只能是 branch_link 或 syscall_table";;
+    esac
+    CONFIG_VALS+=("KSU_LSM_SECURITY_HOOKS=y" "KSU_SUSFS=n" "KPM=n")
+    # 这两个是 builtin-new 在非 GKI 上的硬要求（它靠 kallsyms 找符号）
+    CONFIG_VALS+=("KALLSYMS=y" "KALLSYMS_ALL=y" "SECURITY_SELINUX=y")
+  elif [ "$KSU_MODE" = kprobe ]; then
     CONFIG_VALS+=("KPROBES=y" "KPROBE_EVENTS=y")
-    # SukiSU-Nova 的 Kconfig 额外依赖 EXT4_FS（它要用 ext4_unregister_sysfs）
-    if [ "$KSU_MODE" = sukisu ]; then CONFIG_VALS+=("EXT4_FS=y"); fi
   else
     # 手动集成模式必须关掉 kprobe：KernelSU 的 ksud.c 用 #ifdef CONFIG_KPROBES 二选一决定用哪套钩子
     CONFIG_VALS+=("KPROBES=n" "KPROBE_EVENTS=n")
@@ -244,9 +260,15 @@ if [ -n "$KSU_VERSION_CODE" ]; then
   esac
   if [ -n "$KSU_MK" ] && [ -f "$KSU_MK" ]; then
     log "固定 KernelSU 版本号 = $KSU_VERSION_CODE"
-    sed -i '/-DKSU_GIT_VERSION/s|^|# 由 build-kernel.sh 注释 |' "$KSU_MK"
-    printf '\n# build-kernel.sh: 显式指定 KernelSU 版本号（覆盖 git 计数）\nccflags-y += -DKSU_GIT_VERSION=%s\n' "$KSU_VERSION_CODE" >> "$KSU_MK"
-    ok "$(basename "$(dirname "$KSU_MK")")/Makefile 已锁定版本号"
+    if grep -qE '^KSU_VERSION[[:space:]]*:=' "$KSU_MK"; then
+      # SukiSU-Nova（builtin-new / main）：直接把 Makefile 里的 KSU_VERSION 赋值改成固定值
+      sed -i -E "s|^KSU_VERSION[[:space:]]*:=.*|KSU_VERSION     := ${KSU_VERSION_CODE}|" "$KSU_MK"
+      ok "$(basename "$(dirname "$KSU_MK")")/Makefile 的 KSU_VERSION 已锁定"
+    else
+      sed -i '/-DKSU_GIT_VERSION/s|^|# 由 build-kernel.sh 注释 |' "$KSU_MK"
+      printf '\n# build-kernel.sh: 显式指定 KernelSU 版本号（覆盖 git 计数）\nccflags-y += -DKSU_GIT_VERSION=%s\n' "$KSU_VERSION_CODE" >> "$KSU_MK"
+      ok "$(basename "$(dirname "$KSU_MK")")/Makefile 已锁定版本号"
+    fi
     # 双保险：把 ksu.h 里 "KSU_GIT_VERSION 未定义时退回 16" 的兜底值也改掉，
     # 免得 Makefile 的 -D 因路径判断没生效时又退回 16
     case "$KSU_MODE" in
@@ -267,7 +289,7 @@ fi
 #   1) MODULE_IMPORT_NS() 是 5.4 才引入的宏
 #   2) 一批头文件 4.19 里还不存在（linux/pgtable.h、minmax.h、hex.h、
 #      static_key.h、unaligned.h、set_memory.h），要换成 4.19 里的等价头
-if [ "$KSU_MODE" = sukisu ] && [ -d "$KSU_DIR/kernel" ]; then
+if [ "$KSU_MODE" = sukisu ] && [ "${KSU_SUKISU_TAG#v}" != "$KSU_SUKISU_TAG" ] && [ -d "$KSU_DIR/kernel" ]; then
   python3 - "$KSU_DIR/kernel" "$KVER" <<'PY'
 import sys, os, re
 
@@ -490,6 +512,22 @@ if [ "$KSU_MODE" != none ]; then
 fi
 ok "配置检查通过"
 
+# 快速检查：先单独把 drivers/kernelsu 编一遍（1~3 分钟），
+# 这样 KSU 源码编译不过时能立刻失败，不用等整颗内核跑十几分钟
+if [ "$KSU_MODE" = sukisu ] || [ "$KSU_MODE" = kprobe ] || [ "$KSU_MODE" = manual ]; then
+  log "快速检查：单独编译 drivers/kernelsu"
+  set +e
+  "${MAKE_BASE[@]}" drivers/kernelsu/ >"$LOGS/ksu.log" 2>&1
+  krc=$?
+  set -e
+  if [ "$krc" != 0 ]; then
+    echo
+    grep -nE "error:|fatal error|Error [0-9]+" "$LOGS/ksu.log" | head -30 || tail -30 "$LOGS/ksu.log"
+    die "KernelSU 源码编译失败（日志 $LOGS/ksu.log）——这是全量编译前的快速检查，省下一次十几分钟的空跑"
+  fi
+  ok "drivers/kernelsu 编译通过"
+fi
+
 log "编译 Image.gz（$JOBS 线程，4.19 首次编译约 40–90 分钟）"
 set +e
 "${MAKE_BASE[@]}" Image.gz 2>&1 | tee "$LOGS/build.log"
@@ -522,7 +560,7 @@ if [ -n "$KSUVER_LINE" ]; then echo "    $KSUVER_LINE（KernelSU 内部版本号
 case "$KSU_MODE" in
   builtin)        echo "    KernelSU：使用源码树自带（$KSU_BUNDLED）" ;;
   kprobe|manual)  echo "    KernelSU：官方 $KSU_VERSION（$KSU_MODE 模式）" ;;
-  sukisu)         echo "    KernelSU：SukiSU-Nova $KSU_SUKISU_TAG（kprobe 模式）" ;;
+  sukisu)         echo "    KernelSU：SukiSU-Nova $KSU_SUKISU_TAG（钩子：$KSU_SUKISU_HOOK）" ;;
   none)           echo "    KernelSU：未启用（纯内核）" ;;
 esac
 echo "    内核版本串： $(cat "$OUT/include/config/kernel.release" 2>/dev/null || echo 未知)"
